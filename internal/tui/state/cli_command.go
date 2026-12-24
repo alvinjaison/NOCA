@@ -4,7 +4,6 @@
 package state
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,6 +12,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 const cliCommandRunnerNotConfigured = "CLI command runner is not configured"
@@ -56,64 +56,90 @@ func (r subprocessCommandRunner) run(ctx context.Context, progress ProgressFunc,
 		cmd.Stdin = strings.NewReader(stdin)
 	}
 
+	// Give os/exec the writers instead of reading StdoutPipe/StderrPipe here.
+	// os/exec then copies the streams itself and Wait returns only after the
+	// copies finish. Reading a pipe concurrently with Wait is incorrect,
+	// because Wait closes the pipe and can drop output or fail a command that
+	// exited 0.
 	var stdout bytes.Buffer
-	stdoutPipe, err := configureCommandStdout(cmd, &stdout, streamStdout)
-	if err != nil {
-		return nil, err
+	var stderr strings.Builder
+	stderrLines := &commandLineWriter{progress: progress, output: &stderr}
+	cmd.Stderr = stderrLines
+	var stdoutLines *commandLineWriter
+	if streamStdout {
+		stdoutLines = &commandLineWriter{progress: progress, output: &stdout}
+		cmd.Stdout = stdoutLines
+	} else {
+		cmd.Stdout = &stdout
 	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, err
-	}
+	// A descendant that inherited stdout or stderr can keep the pipes open
+	// after the command exits or is cancelled. Bound how long Wait waits for it.
+	cmd.WaitDelay = commandWaitDelay
+
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-
-	var stderr strings.Builder
-	stderrDone := make(chan error, 1)
-	go scanCommandPipe(stderrPipe, progress, &stderr, stderrDone)
-	stdoutDone := make(chan error, 1)
-	if streamStdout {
-		go scanCommandPipe(stdoutPipe, progress, &stdout, stdoutDone)
-	}
-
 	waitErr := cmd.Wait()
-	stderrScanErr := <-stderrDone
-	var stdoutScanErr error
-	if streamStdout {
-		stdoutScanErr = <-stdoutDone
+	stderrLines.flush()
+	if stdoutLines != nil {
+		stdoutLines.flush()
+	}
+	// ErrWaitDelay is only reported when the command itself exited 0 and a
+	// descendant still held a pipe, so the command succeeded.
+	if errors.Is(waitErr, exec.ErrWaitDelay) {
+		waitErr = nil
 	}
 	if waitErr != nil {
 		return stdout.Bytes(), commandWaitError(fullArgs, waitErr, stderr.String(), stdout.String())
 	}
-	if stderrScanErr != nil {
-		return stdout.Bytes(), fmt.Errorf("read command stderr: %w", stderrScanErr)
-	}
-	if stdoutScanErr != nil {
-		return stdout.Bytes(), fmt.Errorf("read command stdout: %w", stdoutScanErr)
-	}
 	return stdout.Bytes(), nil
 }
 
-func configureCommandStdout(cmd *exec.Cmd, stdout *bytes.Buffer, stream bool) (io.ReadCloser, error) {
-	if stream {
-		return cmd.StdoutPipe()
-	}
-	cmd.Stdout = stdout
-	return nil, nil
+// commandWaitDelay is how long to wait for a command's output pipes to close
+// after it exits or is cancelled.
+const commandWaitDelay = 2 * time.Second
+
+// commandLineWriter splits a command's output into lines. Each non-blank line
+// is reported to progress, and every line is appended to output with a
+// trailing newline.
+type commandLineWriter struct {
+	progress ProgressFunc
+	output   io.Writer
+	pending  []byte
 }
 
-func scanCommandPipe(reader io.Reader, progress ProgressFunc, output io.Writer, done chan<- error) {
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.TrimSpace(line) != "" && progress != nil {
-			progress(line)
+func (w *commandLineWriter) Write(p []byte) (int, error) {
+	w.pending = append(w.pending, p...)
+	consumed := 0
+	for {
+		end := bytes.IndexByte(w.pending[consumed:], '\n')
+		if end < 0 {
+			break
 		}
-		_, _ = io.WriteString(output, line)
-		_, _ = io.WriteString(output, "\n")
+		w.emit(w.pending[consumed : consumed+end])
+		consumed += end + 1
 	}
-	done <- scanner.Err()
+	if consumed > 0 {
+		w.pending = append(w.pending[:0], w.pending[consumed:]...)
+	}
+	return len(p), nil
+}
+
+// flush emits a final line that was not terminated by a newline.
+func (w *commandLineWriter) flush() {
+	if len(w.pending) > 0 {
+		w.emit(w.pending)
+		w.pending = nil
+	}
+}
+
+func (w *commandLineWriter) emit(raw []byte) {
+	line := strings.TrimSuffix(string(raw), "\r")
+	if strings.TrimSpace(line) != "" && w.progress != nil {
+		w.progress(line)
+	}
+	_, _ = io.WriteString(w.output, line)
+	_, _ = io.WriteString(w.output, "\n")
 }
 
 func commandWaitError(fullArgs []string, waitErr error, stderr, stdout string) error {
