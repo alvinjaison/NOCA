@@ -45,9 +45,11 @@ from computer_controller.contracts.execution import (
     ReconcileAccepted,
     ReconcileRejected,
     RequestContext,
+    admission_integrity_hash,
 )
 from computer_controller.contracts.roots import RootCapability
 from computer_controller.contracts.scalars import (
+    MAX_SAFE_JSON_INTEGER,
     AuthContext,
     CoordinateSpace,
     Lane,
@@ -170,8 +172,13 @@ class ReconcilerFixture:
         root_kind=RootKind.WINDOW,
         semantic_actions=None,
         visual_rounding_rule=RoundingRule.NEAREST_HALF_AWAY_FROM_ZERO,
+        monotonic_ns=None,
     ):
-        self.clock = ManualClock()
+        self.clock = (
+            ManualClock()
+            if monotonic_ns is None
+            else ManualClock(monotonic_ns=monotonic_ns)
+        )
         self.identities = OpaqueIdAuthority(
             key=b"r" * 32,
             nonce_source=lambda size: b"n" * size,
@@ -1663,6 +1670,72 @@ class StrictReconcilerTests(unittest.TestCase):
             result.plan.aggregate_resource_claims,
         )
         self.assertNotIn(b"provider-node-2", canonical_request_bytes(projection))
+
+    def test_admission_succeeds_when_the_monotonic_clock_exceeds_json_safe_integers(
+        self,
+    ):
+        # time.monotonic_ns() passes MAX_SAFE_JSON_INTEGER after about 104 days
+        # of host uptime. The deadline is 30 s after admission in this fixture,
+        # so the first origin puts the deadline exactly on the limit.
+        origins = (
+            MAX_SAFE_JSON_INTEGER - 30_000_000_000,
+            MAX_SAFE_JSON_INTEGER - 30_000_000_000 + 1,
+            MAX_SAFE_JSON_INTEGER + 1,
+            2**60,
+        )
+        for origin in origins:
+            with self.subTest(origin=origin):
+                fixture = ReconcilerFixture(Lane.SEMANTIC, monotonic_ns=origin)
+
+                result = fixture.reconcile(
+                    [
+                        ClickAction(
+                            action="click",
+                            target=SemanticRefTarget(ref="@e1"),
+                        )
+                    ]
+                )
+
+                self.assertIsInstance(result, ReconcileAccepted)
+                self.assertEqual(
+                    result.plan.admission_hash,
+                    admission_integrity_hash(result.plan),
+                )
+
+    def test_admission_hash_covers_the_request_budget_but_not_the_clock_origin(self):
+        fixture = ReconcilerFixture(Lane.SEMANTIC)
+        result = fixture.reconcile(
+            [ClickAction(action="click", target=SemanticRefTarget(ref="@e1"))]
+        )
+        self.assertIsInstance(result, ReconcileAccepted)
+        plan = result.plan
+        shift = 7_000_000_000_000_000
+
+        def with_context(**update):
+            return plan.model_copy(
+                update={"context": plan.context.model_copy(update=update)}
+            )
+
+        moved = with_context(
+            admitted_at_monotonic_ns=plan.context.admitted_at_monotonic_ns + shift,
+            absolute_deadline_monotonic_ns=(
+                plan.context.absolute_deadline_monotonic_ns + shift
+            ),
+        )
+        shortened = with_context(
+            absolute_deadline_monotonic_ns=(
+                plan.context.absolute_deadline_monotonic_ns - 1
+            )
+        )
+        later_admission = with_context(
+            admitted_at_monotonic_ns=plan.context.admitted_at_monotonic_ns + 1
+        )
+
+        self.assertEqual(admission_integrity_hash(moved), plan.admission_hash)
+        self.assertNotEqual(admission_integrity_hash(shortened), plan.admission_hash)
+        self.assertNotEqual(
+            admission_integrity_hash(later_admission), plan.admission_hash
+        )
 
     def test_accepted_plan_is_immutable_retention_identity_without_authority(self):
         fixture = ReconcilerFixture(Lane.SEMANTIC)

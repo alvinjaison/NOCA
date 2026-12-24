@@ -63,6 +63,7 @@ from computer_controller.contracts.outcomes import (
 )
 from computer_controller.contracts.protocols import Coordinator
 from computer_controller.contracts.scalars import (
+    MAX_SAFE_JSON_INTEGER,
     AuthContext,
     CoordinateSpace,
     Lane,
@@ -312,6 +313,7 @@ class CoordinatorFixture:
         root_kind=RootKind.WINDOW,
         stage_observer=None,
         fault_control=None,
+        monotonic_ns=None,
     ):
         self.actions = actions or (
             [visual_click()]
@@ -337,6 +339,7 @@ class CoordinatorFixture:
             lane,
             root_kind=root_kind,
             semantic_actions=semantic_actions,
+            monotonic_ns=monotonic_ns,
         )
         self.clock = self.reconciler_fixture.clock
         self.cancellation = ManualCancellation(
@@ -839,6 +842,24 @@ class CoordinatorTests(unittest.TestCase):
         ]
         self.assertEqual(store_methods.count("hold_retention"), 1)
         self.assertEqual(store_methods.count("release_retention"), 1)
+
+    def test_execution_succeeds_when_the_monotonic_clock_exceeds_json_safe_integers(
+        self,
+    ):
+        # time.monotonic_ns() passes MAX_SAFE_JSON_INTEGER after about 104 days
+        # of host uptime.
+        for lane in (Lane.VISUAL, Lane.SEMANTIC):
+            with self.subTest(lane=lane):
+                fixture = CoordinatorFixture(
+                    lane, monotonic_ns=MAX_SAFE_JSON_INTEGER + 1
+                )
+
+                result = fixture.coordinator.execute(
+                    fixture.plan, fixture.cancellation
+                )
+
+                self.assertIsInstance(result, CoordinatorCompleted)
+                self.assertTrue(result.data.results[0].dispatched)
 
     def test_every_supported_visual_action_uses_expected_native_operation(self):
         point = VisualPointTarget(

@@ -39,6 +39,7 @@ from computer_controller.contracts.errors import ErrorCode, ErrorObject, build_e
 from computer_controller.contracts.execution import (
     AdmissionIntegrityProjection,
     ActionExecutionPlan,
+    admission_hash_context,
     GroundedDragTarget,
     GroundedFocusTarget,
     GroundedRootTarget,
@@ -425,7 +426,7 @@ class StrictReconciler:
         aggregate = self._aggregate_claims(action_plans)
         integrity_projection = AdmissionIntegrityProjection(
             contract_version=CONTRACT_VERSION,
-            context=context,
+            context=admission_hash_context(context),
             transaction_id=transaction_id,
             base_state_header=hydrated.header,
             actions=action_plans,

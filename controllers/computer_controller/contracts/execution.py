@@ -338,13 +338,44 @@ class TransactionExecutionPlan(StrictModel):
         return self
 
 
+def admission_hash_context(context: RequestContext) -> RequestContext:
+    """Return ``context`` with its monotonic stamps rebased for hashing.
+
+    The admission hash is canonicalized as RFC 8785 JSON, which rejects
+    integers above ``MAX_SAFE_JSON_INTEGER``. The absolute monotonic stamps are
+    nanosecond readings of a host clock whose origin is arbitrary, and they pass
+    that limit after about 104 days of host uptime. Hashing them raw makes every
+    admission fail from then on.
+
+    Only the distance between the stamps is meaningful to the plan, so shift
+    both by the same amount until the earlier one is 1. The result stays a valid
+    context, keeps the exact request budget under the hash, and is bounded by
+    the request deadline instead of by host uptime. The admission hash is only
+    computed and checked inside one process, so the clock origin is not needed
+    for the comparison.
+    """
+
+    shift = (
+        min(context.admitted_at_monotonic_ns, context.absolute_deadline_monotonic_ns)
+        - 1
+    )
+    return context.model_copy(
+        update={
+            "admitted_at_monotonic_ns": context.admitted_at_monotonic_ns - shift,
+            "absolute_deadline_monotonic_ns": (
+                context.absolute_deadline_monotonic_ns - shift
+            ),
+        }
+    )
+
+
 def admission_integrity_hash(plan: TransactionExecutionPlan) -> str:
     """Recompute the bounded immutable admission hash for an execution plan."""
 
     return canonical_request_hash(
         AdmissionIntegrityProjection(
             contract_version=plan.contract_version,
-            context=plan.context,
+            context=admission_hash_context(plan.context),
             transaction_id=plan.transaction_id,
             base_state_header=plan.base_state.header,
             actions=list(plan.actions),
